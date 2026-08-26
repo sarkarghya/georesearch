@@ -1,0 +1,203 @@
+schema_version: v0.1
+experiment_id: v0_energy_only
+research_question: >-
+  Does OlmoEarth v1.2 Base pretrained initialization improve 24-hour
+  balancing-authority average operational carbon-intensity forecasts over the
+  identical randomly initialized architecture and non-neural baselines?
+
+backbone:
+  model_id: OLMOEARTH_V1_2_BASE
+  huggingface_repo: allenai/OlmoEarth-v1_2-Base
+  encoder_parameters: 114000000
+  embedding_width: 768
+  depth: 12
+  initialization_modes: [pretrained, random_init]
+
+cohort:
+  selection: qualify_from_all_eia930_balancing_authorities
+  minimum_training_bas: 20
+  target_valid_origins: 1000000
+  minimum_continuous_training_years_per_ba: 3
+  debug_ba_roster: [CISO]
+  site_policy: one representative site per ba until native EO features are enabled
+  debug_site:
+    site_id: ciso-sanjose-reference
+    ba_code: CISO
+    latitude: 37.3382
+    longitude: -121.8863
+    role: representative_ba_point_not_claimed_production_data_center
+
+sources:
+  eia930:
+    role: model_features_and_generation_denominator
+    products: [region-data, fuel-type-data, interchange-data]
+  epa_campd:
+    role: labels_only
+    product: state_level_hourly_bulk_csv
+    bulk_page: https://campd.epa.gov/data/bulk-data-files
+    co2_unit: short_tons
+  egrid:
+    role: year_specific_plant_ba_mapping_and_coverage_audit
+  native_eo:
+    enabled: false
+    planned_modalities: [sentinel2_l2a, srtm, worldcover, openstreetmap_raster]
+  hrrr:
+    enabled: false
+
+sample:
+  timezone: UTC
+  cutoff_definition: issue_instant_after_the_last_complete_input_hour
+  history_hours: 24
+  temporal_tokens: 12
+  hours_per_token: 2
+  aggregation: mean
+  lag_hours: [0, 24, 168]
+  base_grid_channels:
+    - demand_mwh
+    - demand_forecast_mwh
+    - total_generation_mwh
+    - coal_generation_mwh
+    - natural_gas_generation_mwh
+    - nuclear_generation_mwh
+    - hydro_generation_mwh
+    - wind_generation_mwh
+    - solar_generation_mwh
+    - petroleum_generation_mwh
+    - total_interchange_mwh
+    - neighboring_interchange_mwh
+  history_channel_order: lag_major_then_base_channel
+  calendar_channels: [hour_sin, hour_cos, weekday_sin, weekday_cos]
+  future_known_channels: []
+  static_feature_channels: []
+  forecast_horizon_hours: 24
+  carbon_target: campd_observed_direct_co2_g_divided_by_eia_total_generation_kwh
+  carbon_target_unit: gCO2_per_kWh
+  auxiliary_targets:
+    - demand_mwh
+    - renewable_share_hydro_wind_solar
+    - fossil_generation_coal_gas_petroleum_mwh
+  tensor_contract:
+    energy_history: [12, 36]
+    calendar_features: [12, 4]
+    future_known: [24, 0]
+    static_features: [0]
+    carbon_target: [24]
+    auxiliary_targets: [24, 3]
+
+availability:
+  require_available_time_per_feature: true
+  reject_if_available_after_cutoff: true
+  campd_as_feature: forbidden
+  previous_campd_carbon_intensity_as_feature: forbidden
+  future_known_policy: disabled_until_original_publication_times_are_audited
+  debug_fixture_only:
+    eia_actual_reporting_lag_hours: 1
+    archived_demand_forecast_available_at: forecasted_period_start
+    status: provisional_conservative_assumption_not_full_data_gate
+
+labels:
+  denominator_minimum_mwh: 1.0
+  keep_observed_and_adjusted_separately: true
+  primary_v0_version: campd_observed_partial
+  coverage_adjustment: null
+  co2_short_ton_to_kg: 907.18474
+  reject_nonfinite: true
+  reject_negative_carbon_intensity: true
+
+splits:
+  method: cutoff_time
+  train: {start: "2019-01-01T00:00:00Z", end_exclusive: "2025-01-01T00:00:00Z"}
+  validation: {start: "2025-01-01T00:00:00Z", end_exclusive: "2026-01-01T00:00:00Z"}
+  test: {start: "2026-01-01T00:00:00Z", end_exclusive: "2027-01-01T00:00:00Z"}
+  purge_target_crossing_boundaries: true
+  test_status: incomplete_until_2026_period_closes
+  geographic_holdout:
+    enabled: true
+    selection: freeze_after_ba_coverage_inventory
+  fit_normalization_on: train_only
+
+model:
+  grid_adapter:
+    input_channels: 36
+    output_width: 768
+    architecture: [linear, gelu, layer_norm]
+  calendar_adapter:
+    input_channels: 4
+    output_width: 768
+    combine: add_to_corresponding_grid_token
+  hourly_slot_embedding: learned_12_slot
+  pooling: learned_query_attention_over_grid_and_available_earth_tokens
+  heads:
+    carbon: 24
+    auxiliary: [24, 3]
+  note: >-
+    The upstream modality registry is not extended in-place. The project wrapper
+    projects grid tokens, appends them to pretrained encoder tokens, and supplies
+    explicit hourly slot/calendar information because native timestamps have day
+    precision rather than hourly precision.
+
+loss:
+  carbon: {name: huber, delta_g_per_kwh: 50.0, weight: 1.0}
+  auxiliary:
+    load: {name: huber, weight: 0.2}
+    renewable_share: {name: huber, weight: 0.2}
+    fossil_generation: {name: huber, weight: 0.2}
+
+training:
+  precision: bf16-mixed
+  micro_batch_size: 32
+  gradient_accumulation_steps: 8
+  effective_batch_size_per_gpu: 256
+  gradient_clip_norm: 1.0
+  seeds: [17, 29, 43]
+  early_stopping:
+    monitor: validation_carbon_mae
+    patience_epochs: 3
+  stages:
+    stage_a:
+      trainable: [grid_adapter, calendar_adapter, hourly_slot_embedding, pooling, heads]
+      frozen: [all_backbone_parameters]
+      optimizer: adamw
+      learning_rate: 0.0003
+      weight_decay: 0.02
+      max_epochs: 10
+    stage_b:
+      trainable: [backbone_blocks_8_to_11, backbone_final_norm, adapters, pooling, heads]
+      frozen: [backbone_patch_embeddings, backbone_blocks_0_to_7]
+      optimizer: adamw
+      learning_rate: 0.0001
+      weight_decay: 0.02
+      max_epochs: 10
+    stage_c:
+      trainable: [all_parameters]
+      optimizer: LayerDecayAdamW
+      learning_rate: 0.0001
+      layer_decay_rate: 0.65
+      num_layers: 12
+      weight_decay: 0.02
+      max_epochs: 5
+  budget_rule: >-
+    Convert epochs to steps from measured N_train and effective batch size after
+    data readiness; compare pretrained and random-init runs at identical data
+    passes, data order, stopping rules, and seeds.
+
+baselines: [persistence, seasonal_naive_24h, seasonal_naive_168h, lightgbm]
+metrics:
+  primary: [mae_g_per_kwh, rmse_g_per_kwh]
+  horizons: [1, 6, 12, 24]
+  slices: [ba, season, high_intensity_event, forecast_horizon]
+
+compute:
+  provider: Modal
+  accelerator: A100-80GB
+  price_assumption_usd_per_gpu_hour: 2.50
+  hard_gpu_budget_usd: 960
+  incidental_reserve_usd: 40
+  gpu_hour_ceiling: 384
+  allocation_gpu_hours:
+    smoke_and_throughput: 24
+    core_pretrained_vs_random: 288
+    ablations_and_retries: 72
+  max_parallel_independent_runs: 6
+  default_ddp: false
+  launch_requires_gates_0_through_7: true
